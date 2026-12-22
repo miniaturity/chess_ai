@@ -16,17 +16,18 @@ for s in SOUND_NAMES:
 
 # --- GAME SETTINGS ---
 # Set both to False to watch two AI agents battle each other!
-HUMAN_PLAYS_WHITE = True
-HUMAN_PLAYS_BLACK = False
+HUMAN_PLAYS_WHITE = False
+HUMAN_PLAYS_BLACK = True
 AI_DEPTH = 3
 AI_MIN_DELAY_MS = 500  # Minimum time before the AI's move appears
-
+FLIP_BOARD = HUMAN_PLAYS_BLACK and not HUMAN_PLAYS_WHITE
 
 def get_square_from_mouse(pos: tuple[int, int]) -> int:
     col = min(max(pos[0] // SQ_SIZE, 0), 7)
     row = min(max(pos[1] // SQ_SIZE, 0), 7)
+    if FLIP_BOARD:
+        return chess.square(7 - col, row)
     return chess.square(col, 7 - row)
-
 
 def as_move(board: chess.Board, from_sq: int, to_sq: int) -> chess.Move:
     """Build a move, auto-promoting pawns to a Queen."""
@@ -139,7 +140,7 @@ def main():
 
     # 1. Initialize Model, View, and Agents
     board = chess.Board()
-    view = ChessView(screen)
+    view = ChessView(screen, flipped=FLIP_BOARD)
     humans = {chess.WHITE: HUMAN_PLAYS_WHITE, chess.BLACK: HUMAN_PLAYS_BLACK}
     agents = {c: None if humans[c] else ChessAgent(c, max_depth=AI_DEPTH) for c in chess.COLORS}
 

@@ -20,14 +20,9 @@ PIECES = {
 }
 
 
-def square_rect(sq: int) -> pygame.Rect:
-    col = chess.square_file(sq)
-    row = 7 - chess.square_rank(sq)
-    return pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
-
-
 class ChessView:
-    def __init__(self, screen: pygame.Surface):
+    def __init__(self, screen: pygame.Surface, flipped: bool = False):
+        self.flipped = flipped
         self.screen = screen
         self.banner_font = pygame.font.SysFont("arial", 36, bold=True)
         self.board_image = pygame.transform.scale(
@@ -82,15 +77,23 @@ class ChessView:
         if board.is_game_over():
             self._draw_game_over(board)
 
+    def square_rect(self, sq: int) -> pygame.Rect:
+        col = chess.square_file(sq)
+        row = 7 - chess.square_rank(sq)
+        if self.flipped:
+            col, row = 7 - col, 7 - row
+        return pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
+
+
     def _highlight(self, sq: int, light: tuple[int, int, int], dark: tuple[int, int, int]):
-        rect = square_rect(sq)
+        rect = self.square_rect(sq)
         is_light = (rect.x // SQ_SIZE + rect.y // SQ_SIZE) % 2 == 0
         pygame.draw.rect(self.screen, light if is_light else dark, rect)
 
     def _highlight_alpha(self, sq: int, rgba: tuple[int, int, int, int]):
         overlay = pygame.Surface((SQ_SIZE, SQ_SIZE), pygame.SRCALPHA)
         overlay.fill(rgba)
-        self.screen.blit(overlay, square_rect(sq).topleft)
+        self.screen.blit(overlay, self.square_rect(sq).topleft)
 
     def _draw_transparent_circle(self, color, center, radius, width=0):
         target_rect = pygame.Rect(center, (0, 0)).inflate((radius * 2, radius * 2))
@@ -100,7 +103,7 @@ class ChessView:
 
     def _draw_move_hints(self, board: chess.Board, targets: list[int]):
         for sq in set(targets):
-            center = square_rect(sq).center
+            center = self.square_rect(sq).center
             if board.piece_at(sq):
                 self._draw_transparent_circle((0, 0, 0, 30), center, SQ_SIZE // 2, 7)
             else:
@@ -112,7 +115,7 @@ class ChessView:
             if sq == dragged_sq:
                 image = image.copy()
                 image.set_alpha(90)  # faded ghost on the origin square if dragged
-            self.screen.blit(image, square_rect(sq))
+            self.screen.blit(image, self.square_rect(sq))
 
     def _draw_dragged(self, piece: chess.Piece | None, pos: tuple[int, int]):
         if piece is None:
