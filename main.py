@@ -274,6 +274,7 @@ def main():
             selected_sq,
             targets_for(shown, selected_sq),
             premoves,
+            pygame.mouse.get_pos(),
             pygame.mouse.get_pos() if dragging else None,
             last_move,
         )

@@ -38,12 +38,14 @@ class ChessView:
         selected_sq: int | None,
         targets: list[int],
         premoves: list[chess.Move],
+        mouse_pos: tuple[int, int] | None,
         drag_pos: tuple[int, int] | None,
         last_move: chess.Move | None = None,
     ):
         """
         board is the real game
         shown is the board with premoves applied
+        mouse_pos is the mouse in any case
         drag_pos is the mouse while dragging
         last_move is the most recent non-player move (blue highlight)
         """
@@ -68,6 +70,7 @@ class ChessView:
 
         self._draw_pieces(shown, dragged_sq)
         self._draw_move_hints(shown, targets)
+        self._draw_hover(shown, mouse_pos, drag_pos)
 
         if dragged_sq is not None and drag_pos is not None:
             self._draw_dragged(shown.piece_at(dragged_sq), drag_pos)
@@ -116,12 +119,18 @@ class ChessView:
     def _draw_dragged(self, piece: chess.Piece | None, pos: tuple[int, int]):
         if piece is None:
             return
-        col = min(max(pos[0] // SQ_SIZE, 0), DIMENSION - 1)
-        row = min(max(pos[1] // SQ_SIZE, 0), DIMENSION - 1)
-        hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
-        pygame.draw.rect(self.screen, (255, 255, 255), hover, 4)
         image = self.piece_images[piece.symbol()]
-        self.screen.blit(image, image.get_rect(center=pos))
+        enlarged_image = pygame.transform.smoothscale(image, (SQ_SIZE * 1.07, SQ_SIZE * 1.07))
+        self.screen.blit(enlarged_image, enlarged_image.get_rect(center=pos))
+
+    def _draw_hover(self, board: chess.Board, mouse_pos: tuple[int, int], drag_pos):
+        if mouse_pos is None: return
+        col = min(max(mouse_pos[0] // SQ_SIZE, 0), DIMENSION - 1)
+        row = min(max(mouse_pos[1] // SQ_SIZE, 0), DIMENSION - 1)
+        sq = chess.square(7 - col, row) if self.flipped else chess.square(row, 7 - col)
+        if board.piece_at(sq) or drag_pos is not None:
+            hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
+            pygame.draw.rect(self.screen, (255, 255, 255), hover, 3)
 
     def _draw_game_over(self, board: chess.Board):
         outcome = board.outcome()
