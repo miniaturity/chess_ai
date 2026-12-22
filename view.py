@@ -1,27 +1,30 @@
-import pygame, chess
+import pygame
+import chess
 
-# Display constants
 WIDTH, HEIGHT = 640, 640
 DIMENSION = 8
 SQ_SIZE = WIDTH // DIMENSION
 
-# Colors
 HIGHLIGHT_LIGHT_SQ = (152, 219, 235)
 HIGHLIGHT_DARK_SQ = (110, 188, 211)
 PREMOVE_LIGHT_SQ = (244, 134, 122)
 PREMOVE_DARK_SQ = (214, 98, 90)
+LAST_MOVE_YELLOW = (245, 214, 66, 135)
+CHECK_RED = (220, 50, 47, 145)
 TEXT_BG = (0, 0, 0)
 
-# Mapping for pieces
+
 PIECES = {
     'P': "wp.png", 'N': "wn.png", 'B': "wb.png", 'R': "wr.png", 'Q': "wq.png", 'K': "wk.png",
-    'p': "bp.png", 'n': "bn.png", 'b': "bb.png", 'r': "br.png", 'q': "bq.png", 'k': "bk.png"
+    'p': "bp.png", 'n': "bn.png", 'b': "bb.png", 'r': "br.png", 'q': "bq.png", 'k': "bk.png",
 }
+
 
 def square_rect(sq: int) -> pygame.Rect:
     col = chess.square_file(sq)
     row = 7 - chess.square_rank(sq)
     return pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
+
 
 class ChessView:
     def __init__(self, screen: pygame.Surface):
@@ -29,41 +32,65 @@ class ChessView:
         self.banner_font = pygame.font.SysFont("arial", 36, bold=True)
         self.board_image = pygame.transform.scale(
             pygame.image.load("assets/board.png"),
-            (WIDTH, HEIGHT)
+            (WIDTH, HEIGHT),
         )
         self.piece_images = {}
         for symbol, file_name in PIECES.items():
             image = pygame.image.load("assets/pieces/" + file_name).convert_alpha()
             self.piece_images[symbol] = pygame.transform.smoothscale(image, (SQ_SIZE, SQ_SIZE))
 
-    def draw_game_state(self, board: chess.Board, shown: chess.Board, selected_sq: int | None,
-                        targets: list[int], premoves: list[chess.Move],
-                        drag_pos: tuple[int, int] | None):
+    def draw_game_state(
+        self,
+        board: chess.Board,
+        shown: chess.Board,
+        selected_sq: int | None,
+        targets: list[int],
+        premoves: list[chess.Move],
+        drag_pos: tuple[int, int] | None,
+        last_move: chess.Move | None = None,
+    ):
         """
-        board is the real game 
+        board is the real game
         shown is the board with premoves applied
         drag_pos is the mouse while dragging
-        rayhan alwi is the goat
-        baojun is the baojun
+        last_move is the most recent non-player move (yellow highlight)
         """
         dragged_sq = selected_sq if drag_pos else None
         self.screen.blit(self.board_image, (0, 0))
+
+        if last_move is not None:
+            self._highlight_alpha(last_move.from_square, LAST_MOVE_YELLOW)
+            self._highlight_alpha(last_move.to_square, LAST_MOVE_YELLOW)
+
         for move in premoves:
             self._highlight(move.from_square, PREMOVE_LIGHT_SQ, PREMOVE_DARK_SQ)
             self._highlight(move.to_square, PREMOVE_LIGHT_SQ, PREMOVE_DARK_SQ)
+
+        if board.is_check():
+            king_sq = board.king(board.turn)
+            if king_sq is not None:
+                self._highlight_alpha(king_sq, CHECK_RED)
+
         if selected_sq is not None:
             self._highlight(selected_sq, HIGHLIGHT_LIGHT_SQ, HIGHLIGHT_DARK_SQ)
+
         self._draw_pieces(shown, dragged_sq)
         self._draw_move_hints(shown, targets)
-        if dragged_sq is not None:
+
+        if dragged_sq is not None and drag_pos is not None:
             self._draw_dragged(shown.piece_at(dragged_sq), drag_pos)
         if board.is_game_over():
             self._draw_game_over(board)
 
-    def _highlight(self, sq, light, dark):
+    def _highlight(self, sq: int, light: tuple[int, int, int], dark: tuple[int, int, int]):
         rect = square_rect(sq)
         is_light = (rect.x // SQ_SIZE + rect.y // SQ_SIZE) % 2 == 0
         pygame.draw.rect(self.screen, light if is_light else dark, rect)
+
+    def _highlight_alpha(self, sq: int, rgba: tuple[int, int, int, int]):
+        overlay = pygame.Surface((SQ_SIZE, SQ_SIZE), pygame.SRCALPHA)
+        overlay.fill(rgba)
+        self.screen.blit(overlay, square_rect(sq).topleft)
 
     def _draw_transparent_circle(self, color, center, radius, width=0):
         target_rect = pygame.Rect(center, (0, 0)).inflate((radius * 2, radius * 2))
@@ -87,15 +114,20 @@ class ChessView:
                 image.set_alpha(90)  # faded ghost on the origin square if dragged
             self.screen.blit(image, square_rect(sq))
 
-    def _draw_dragged(self, piece: chess.Piece, pos: tuple[int, int]):
-        # outline the square under the cursor, then draw the piece on the cursor 
-        hover = pygame.Rect(pos[0] // SQ_SIZE * SQ_SIZE, pos[1] // SQ_SIZE * SQ_SIZE, SQ_SIZE, SQ_SIZE)
+    def _draw_dragged(self, piece: chess.Piece | None, pos: tuple[int, int]):
+        if piece is None:
+            return
+        col = min(max(pos[0] // SQ_SIZE, 0), DIMENSION - 1)
+        row = min(max(pos[1] // SQ_SIZE, 0), DIMENSION - 1)
+        hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
         pygame.draw.rect(self.screen, (255, 255, 255), hover, 4)
         image = self.piece_images[piece.symbol()]
         self.screen.blit(image, image.get_rect(center=pos))
 
     def _draw_game_over(self, board: chess.Board):
         outcome = board.outcome()
+        if outcome is None:
+            return
         if outcome.winner == chess.WHITE:
             msg = "Checkmate! White Wins!"
         elif outcome.winner == chess.BLACK:
