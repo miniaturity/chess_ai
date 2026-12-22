@@ -1,7 +1,6 @@
 import chess
 import random
 
-
 # Simplified Piece-Square Tables (from White's perspective, index 0 = a1, 63 = h8)
 PAWN_PST = [
     0,  0,  0,  0,  0,  0,  0,  0,
@@ -44,17 +43,55 @@ EXTENDED_CENTER = {
     chess.C6, chess.D6, chess.E6, chess.F6,
 }
 
+# Compact SAN opening book: tuple of prior moves (UCI) -> list of candidate SAN responses
+OPENING_BOOK: dict[tuple[str, ...], list[str]] = {
+    (): ["e4", "d4", "c4", "Nf3"],
+    ("e2e4",): ["e5", "c5", "e6", "c6"],
+    ("e2e4", "e7e5"): ["Nf3", "Nc3"],
+    ("e2e4", "e7e5", "g1f3"): ["Nc6", "Nf6"],
+    ("e2e4", "e7e5", "g1f3", "b8c6"): ["Bb5", "Bc4", "d4"],
+    ("e2e4", "e7e5", "g1f3", "b8c6", "f1b5"): ["a6", "Nf6"],
+    ("e2e4", "e7e5", "g1f3", "b8c6", "f1c4"): ["Bc5", "Nf6"],
+    ("e2e4", "c7c5"): ["Nf3", "Nc3", "d4"],
+    ("d2d4",): ["d5", "Nf6", "e6"],
+    ("d2d4", "d7d5"): ["c4", "Nf3"],
+    ("d2d4", "g8f6"): ["c4", "Nf3"],
+    ("c2c4",): ["e5", "c5", "Nf6"],
+    ("g1f3",): ["d5", "Nf6", "c5"],
+}
+
 
 class ChessAgent:
-    def __init__(self, color: chess.Color, max_depth: int = 3):
+    def __init__(self, color: chess.Color, max_depth: int = 3, use_book: bool = True):
         self.color = color
         self.max_depth = max_depth
+        self.use_book = use_book
+
+    def _book_move(self, board: chess.Board) -> chess.Move | None:
+        if not self.use_book or board.fullmove_number > 8:
+            return None
+        history = tuple(m.uci() for m in board.move_stack)
+        candidates = OPENING_BOOK.get(history)
+        if not candidates:
+            return None
+        for san in random.sample(candidates, len(candidates)):
+            try:
+                move = board.parse_san(san)
+                if move in board.legal_moves:
+                    return move
+            except ValueError:
+                continue
+        return None
 
     def get_move(self, board: chess.Board) -> chess.Move:
-        """Return the best legal move using Minimax with Alpha-Beta pruning."""
+        """Return the best legal move using an opening book (if enabled) + Alpha-Beta Minimax."""
         legal_moves = list(board.legal_moves)
         if not legal_moves:
             raise ValueError("No legal moves available.")
+
+        book_move = self._book_move(board)
+        if book_move is not None:
+            return book_move
 
         ordered_moves = self._order_moves(board, legal_moves)
         maximizing = board.turn == self.color
@@ -96,7 +133,6 @@ class ChessAgent:
     ) -> float:
         """Alpha-Beta Minimax from self.color's perspective (positive = good for self.color)."""
         if board.is_checkmate():
-            # Prefer faster mates and delay being mated
             return -(99999 + depth) if maximizing_player else (99999 + depth)
         if board.is_stalemate() or board.is_insufficient_material() or board.can_claim_draw():
             return 0.0
@@ -127,7 +163,7 @@ class ChessAgent:
             return value
 
     def _order_moves(self, board: chess.Board, moves: list[chess.Move]) -> list[chess.Move]:
-        """Search captures, promotions, and checks first to maximize alpha-beta pruning."""
+        """Search captures, promotions, checks, and central pawn moves first."""
         piece_values = {
             chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3,
             chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0,
@@ -145,6 +181,8 @@ class ChessAgent:
                 score += 80
             if board.gives_check(move):
                 score += 40
+            if board.piece_type_at(move.from_square) == chess.PAWN and move.to_square in CENTER_SQUARES:
+                score += 25
             return score
 
         return sorted(moves, key=move_priority, reverse=True)
@@ -158,7 +196,6 @@ class ChessAgent:
         return score
 
     def _is_opening(self, board: chess.Board) -> bool:
-        # Rough heuristic: early fullmove number and heavy pieces still on back ranks
         if board.fullmove_number > 12:
             return False
         developed_minor_or_queen = 0
@@ -171,10 +208,7 @@ class ChessAgent:
         return developed_minor_or_queen < 6
 
     def evaluate_board(self, board: chess.Board) -> float:
-        """
-        Evaluate from self.color's perspective (positive = good for self.color).
-        Combines material, piece-square tables, and opening heuristics.
-        """
+        """Evaluate from self.color's perspective (material + PST + opening heuristics)."""
         if board.is_checkmate():
             return -99999.0 if board.turn == self.color else 99999.0
         if board.is_stalemate() or board.is_insufficient_material():
@@ -187,20 +221,16 @@ class ChessAgent:
 
         white_score = 0.0
         black_score = 0.0
-
         for pt, val in piece_values.items():
             white_score += len(board.pieces(pt, chess.WHITE)) * val
             black_score += len(board.pieces(pt, chess.BLACK)) * val
 
-        # Positional tables
-        white_score += self._pst_score(board, chess.PAWN, PAWN_PST) * 0.0
         pst_diff = (
             self._pst_score(board, chess.PAWN, PAWN_PST)
             + self._pst_score(board, chess.KNIGHT, KNIGHT_PST)
             + self._pst_score(board, chess.BISHOP, BISHOP_PST)
         )
 
-        # opening principles
         opening_diff = 0.0
         if self._is_opening(board):
             opening_diff = self._opening_bonus(board, chess.WHITE) - self._opening_bonus(board, chess.BLACK)
@@ -211,14 +241,26 @@ class ChessAgent:
     def _opening_bonus(self, board: chess.Board, color: chess.Color) -> float:
         bonus = 0.0
         back_rank = 0 if color == chess.WHITE else 7
+        home_e_pawn = chess.E2 if color == chess.WHITE else chess.E7
+        home_d_pawn = chess.D2 if color == chess.WHITE else chess.D7
 
-        # develop knights & bishops off the back rank
-        for pt in (chess.KNIGHT, chess.BISHOP):
-            for sq in board.pieces(pt, color):
-                if chess.square_rank(sq) != back_rank:
-                    bonus += 25.0
+        # Develop both knights and bishops off the back rank
+        for sq in board.pieces(chess.KNIGHT, color):
+            if chess.square_rank(sq) != back_rank:
+                bonus += 25.0
+        for sq in board.pieces(chess.BISHOP, color):
+            if chess.square_rank(sq) != back_rank:
+                bonus += 30.0
 
-        # penalize early queen moves before minor pieces develop
+        # Encourage central pawns & penalize blocking unmoved e/d pawns
+        for home_sq in (home_e_pawn, home_d_pawn):
+            piece = board.piece_at(home_sq)
+            if piece is None:
+                bonus += 15.0
+            elif piece.color == color and piece.piece_type != chess.PAWN:
+                bonus -= 20.0
+
+        # Penalize early queen sorties before minor pieces develop
         undeveloped_minors = sum(
             1
             for pt in (chess.KNIGHT, chess.BISHOP)
@@ -233,30 +275,27 @@ class ChessAgent:
         for sq in CENTER_SQUARES:
             piece = board.piece_at(sq)
             if piece and piece.color == color:
-                bonus += 20.0 if piece.piece_type == chess.PAWN else 12.0
+                bonus += 25.0 if piece.piece_type == chess.PAWN else 12.0
             bonus += 4.0 * len(board.attackers(color, sq))
 
         for sq in EXTENDED_CENTER:
             bonus += 1.5 * len(board.attackers(color, sq))
 
-        # reward castling rights/castled king, penalize losing castling early
+        # King safety & castling
         king_sq = board.king(color)
         if king_sq is not None:
             king_file = chess.square_file(king_sq)
-            if chess.square_rank(king_sq) == back_rank and king_file in (6, 2):  # g/c file
-                bonus += 45.0
+            if chess.square_rank(king_sq) == back_rank and king_file in (6, 2):
+                bonus += 55.0
             elif board.has_castling_rights(color):
-                bonus += 15.0
+                bonus += 18.0
             else:
-                bonus -= 20.0
+                bonus -= 25.0
 
-        # piece activity
+        # Piece activity
         saved_turn = board.turn
-        if board.turn != color:
-            board.turn = color
-            bonus += 1.2 * board.legal_moves.count()
-            board.turn = saved_turn
-        else:
-            bonus += 1.2 * board.legal_moves.count()
+        board.turn = color
+        bonus += 1.2 * board.legal_moves.count()
+        board.turn = saved_turn
 
         return bonus
