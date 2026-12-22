@@ -18,6 +18,7 @@ def get_square_from_mouse(pos: tuple[int, int]) -> int:
 def main():
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    pygame.display.set_icon(pygame.image.load("assets/favicon.png"))
     pygame.display.set_caption("AI Chess - MVC Architecture")
     clock = pygame.time.Clock()
 
