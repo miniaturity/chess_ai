@@ -4,6 +4,16 @@ import chess
 from view import ChessView, WIDTH, HEIGHT, SQ_SIZE
 from agent import ChessAgent
 
+# Load sounds
+pygame.mixer.init()
+SOUND_NAMES = [
+    "capture", "castle", "game-end", "game-start", "illegal",
+    "move-check", "move-opponent", "move-self", "premove", "promote"
+]
+SOUNDS = {}
+for s in SOUND_NAMES:
+    SOUNDS[s] = pygame.mixer.Sound("assets/sounds/" + s + ".ogg")
+
 # --- GAME SETTINGS ---
 # Set both to False to watch two AI agents battle each other!
 HUMAN_PLAYS_WHITE = True
@@ -88,6 +98,24 @@ def start_ai(agent: ChessAgent, board: chess.Board) -> dict:
     threading.Thread(target=work, args=(board.copy(),), daemon=True).start()
     return job
 
+def push_move_with_sound(board, move, default_sound):
+    is_capture = board.is_capture(move)
+    is_castling = board.is_castling(move)
+    is_promotion = move.promotion is not None
+    board.push(move)
+    if board.is_check():
+        SOUNDS["move-check"].play()
+    elif is_capture:
+        SOUNDS["capture"].play()
+    elif is_castling:
+        SOUNDS["castle"].play()
+    elif is_promotion:
+        SOUNDS["promote"].play()
+    else:
+        SOUNDS[default_sound].play()
+    if board.is_game_over():
+        SOUNDS["game-end"].play()
+
 def main():
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
@@ -107,6 +135,7 @@ def main():
     premoves = []
     ai_job = None
     running = True
+    SOUNDS["game-start"].play()
 
     def controlled_color():
         """Which side the mouse currently controls (None for AI vs AI)."""
@@ -128,9 +157,10 @@ def main():
             return False
         move = as_move(shown, from_sq, to_sq)
         if humans[board.turn]:
-            board.push(move)
+            push_move_with_sound(board, move, "move-self")
         else:
             premoves.append(move)
+            SOUNDS["premove"].play()
         return True
 
     while running:
@@ -146,6 +176,7 @@ def main():
                 premoves.clear()
                 selected_sq, dragging = None, False
                 ai_job = None  # Any search still running is ignored
+                SOUNDS["game-start"].play()
 
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
                 # right click cancels premoves and selection, just like chess.com..
@@ -158,9 +189,12 @@ def main():
                     continue
                 sq = get_square_from_mouse(event.pos)
                 shown = apply_premoves(board, premoves)
-                if selected_sq is not None and try_move(shown, selected_sq, sq):
-                    selected_sq = None  # Click-to-move
-                    continue
+                if selected_sq is not None:
+                    if try_move(shown, selected_sq, sq):
+                        selected_sq = None
+                        continue
+                    elif shown.piece_at(sq) is None:
+                        SOUNDS["illegal"].play()
                 piece = shown.piece_at(sq)
                 if piece and piece.color == color:
                     deselect_on_release = selected_sq == sq
@@ -175,7 +209,8 @@ def main():
                     if deselect_on_release:
                         selected_sq = None
                 else:
-                    try_move(apply_premoves(board, premoves), selected_sq, sq)
+                    if not try_move(apply_premoves(board, premoves), selected_sq, sq):
+                        SOUNDS["illegal"].play()
                     selected_sq = None  # illegal drops snap back
 
         # 3. Handle AI Turn (never blocks the window)
@@ -192,12 +227,12 @@ def main():
                     print(f"ILLEGAL MOVE ATTEMPTED BY AI: {ai_move}")
                     running = False
                 else:
-                    board.push(ai_move)
+                    push_move_with_sound(board, ai_move, "move-opponent")
                     # Play the next premove instantly, or drop the queue if illegal
                     if premoves and humans[board.turn]:
                         premove = premoves.pop(0)
                         if premove in board.legal_moves:
-                            board.push(premove)
+                            push_move_with_sound(board, premove, "move-self")
                         else:
                             premoves.clear()
 
