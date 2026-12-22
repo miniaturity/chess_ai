@@ -1,3 +1,4 @@
+import threading
 import pygame
 import chess
 from view import ChessView, WIDTH, HEIGHT, SQ_SIZE
@@ -8,12 +9,84 @@ from agent import ChessAgent
 HUMAN_PLAYS_WHITE = True
 HUMAN_PLAYS_BLACK = False
 AI_DEPTH = 3
+AI_MIN_DELAY_MS = 500  # Minimum time before the AI's move appears
 
 def get_square_from_mouse(pos: tuple[int, int]) -> int:
-    x, y = pos
-    col = x // SQ_SIZE
-    row = y // SQ_SIZE
+    col = min(max(pos[0] // SQ_SIZE, 0), 7)
+    row = min(max(pos[1] // SQ_SIZE, 0), 7)
     return chess.square(col, 7 - row)
+
+def as_move(board: chess.Board, from_sq: int, to_sq: int) -> chess.Move:
+    """Build a move, auto-promoting pawns to a Queen."""
+    promotion = None
+    if board.piece_type_at(from_sq) == chess.PAWN and chess.square_rank(to_sq) in (0, 7):
+        promotion = chess.QUEEN
+    return chess.Move(from_sq, to_sq, promotion=promotion)
+
+def apply_premoves(board: chess.Board, premoves: list[chess.Move]) -> chess.Board:
+    """Return the board as it should LOOK with all premoves made."""
+    virtual = board.copy(stack=False)
+    for move in premoves:
+        piece = virtual.remove_piece_at(move.from_square)
+        if move.promotion:
+            piece = chess.Piece(move.promotion, piece.color)
+        virtual.set_piece_at(move.to_square, piece)
+        # Castling: bring the rook along
+        df = chess.square_file(move.to_square) - chess.square_file(move.from_square)
+        if piece.piece_type == chess.KING and abs(df) == 2:
+            rank = chess.square_rank(move.from_square)
+            rook = virtual.remove_piece_at(chess.square(7 if df > 0 else 0, rank))
+            if rook:
+                virtual.set_piece_at(chess.square(5 if df > 0 else 3, rank), rook)
+    return virtual
+
+def premove_targets(board: chess.Board, from_sq: int) -> list[int]:
+    """Squares a piece could ever reach, ignoring blockers, checks and captures."""
+    piece = board.piece_at(from_sq)
+    kind, color = piece.piece_type, piece.color
+    f0, r0 = chess.square_file(from_sq), chess.square_rank(from_sq)
+    targets = []
+    for sq in chess.SQUARES:
+        if sq == from_sq:
+            continue
+        df, dr = chess.square_file(sq) - f0, chess.square_rank(sq) - r0
+        diagonal, straight = abs(df) == abs(dr), df == 0 or dr == 0
+        if kind == chess.PAWN:
+            step = 1 if color == chess.WHITE else -1
+            start = 1 if color == chess.WHITE else 6
+            ok = (abs(df) <= 1 and dr == step) or (df == 0 and dr == 2 * step and r0 == start)
+        elif kind == chess.KNIGHT:
+            ok = {abs(df), abs(dr)} == {1, 2}
+        elif kind == chess.BISHOP:
+            ok = diagonal
+        elif kind == chess.ROOK:
+            ok = straight
+        elif kind == chess.QUEEN:
+            ok = diagonal or straight
+        else:
+            ok = max(abs(df), abs(dr)) == 1
+            home = chess.E1 if color == chess.WHITE else chess.E8
+            if from_sq == home and dr == 0 and abs(df) == 2:
+                ok = (board.has_kingside_castling_rights(color) if df > 0
+                      else board.has_queenside_castling_rights(color))
+        if ok:
+            targets.append(sq)
+    return targets
+
+def start_ai(agent: ChessAgent, board: chess.Board) -> dict:
+    """Run the agent in the background so the window stays responsive."""
+    job = {"move": None, "error": None, "done": False, "started": pygame.time.get_ticks()}
+
+    def work(board_copy):
+        try:
+            job["move"] = agent.get_move(board_copy)
+        except Exception as e:
+            job["error"] = e
+        job["done"] = True
+
+    # Pass a copy of the board so a buggy agent can't corrupt the real game state!
+    threading.Thread(target=work, args=(board.copy(),), daemon=True).start()
+    return job
 
 def main():
     pygame.init()
@@ -25,76 +98,125 @@ def main():
     # 1. Initialize Model, View, and Agents
     board = chess.Board()
     view = ChessView(screen)
-    
-    white_agent = None if HUMAN_PLAYS_WHITE else ChessAgent(chess.WHITE, max_depth=AI_DEPTH)
-    black_agent = None if HUMAN_PLAYS_BLACK else ChessAgent(chess.BLACK, max_depth=AI_DEPTH)
+    humans = {chess.WHITE: HUMAN_PLAYS_WHITE, chess.BLACK: HUMAN_PLAYS_BLACK}
+    agents = {c: None if humans[c] else ChessAgent(c, max_depth=AI_DEPTH) for c in chess.COLORS}
 
     selected_sq = None
-    valid_moves_for_selected = []
+    dragging = False
+    deselect_on_release = False
+    premoves = []
+    ai_job = None
     running = True
 
-    while running:
-        is_human_turn = (
-            (board.turn == chess.WHITE and HUMAN_PLAYS_WHITE) or
-            (board.turn == chess.BLACK and HUMAN_PLAYS_BLACK)
-        )
+    def controlled_color():
+        """Which side the mouse currently controls (None for AI vs AI)."""
+        if humans[board.turn]:
+            return board.turn
+        other = not board.turn
+        return other if humans[other] else None
 
-        # 2. Handle User Input (Human Turn)
+    def targets_for(shown, sq):
+        if sq is None:
+            return []
+        if humans[board.turn]:
+            return [m.to_square for m in board.legal_moves if m.from_square == sq]
+        return premove_targets(shown, sq)
+
+    def try_move(shown, from_sq, to_sq) -> bool:
+        """Play a move on our turn, or queue it as a premove"""
+        if to_sq not in targets_for(shown, from_sq):
+            return False
+        move = as_move(shown, from_sq, to_sq)
+        if humans[board.turn]:
+            board.push(move)
+        else:
+            premoves.append(move)
+        return True
+
+    while running:
+        # 2. Handle User Input (allowed on both turns)
         for event in pygame.event.get():
+            keys = pygame.key.get_pressed()
+
             if event.type == pygame.QUIT:
                 running = False
-            
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_r:  # Press 'R' to reset game
-                    board.reset()
-                    selected_sq = None
-                    valid_moves_for_selected = []
 
-            elif event.type == pygame.MOUSEBUTTONDOWN and is_human_turn and not board.is_game_over():
-                clicked_sq = get_square_from_mouse(pygame.mouse.get_pos())
-                
-                # Check if player clicked a valid destination square
-                move = chess.Move(selected_sq, clicked_sq) if selected_sq is not None else None
-                
-                # Auto-promote pawns to Queen for simplicity in UI
-                if selected_sq is not None and board.piece_type_at(selected_sq) == chess.PAWN:
-                    if chess.square_rank(clicked_sq) in (0, 7):
-                        move = chess.Move(selected_sq, clicked_sq, promotion=chess.QUEEN)
+            elif event.type == pygame.KEYDOWN and keys[pygame.K_LSHIFT] and keys[pygame.K_r]:  # Reset
+                board.reset()
+                premoves.clear()
+                selected_sq, dragging = None, False
+                ai_job = None  # Any search still running is ignored
 
-                if move in board.legal_moves:
-                    board.push(move)
-                    selected_sq = None
-                    valid_moves_for_selected = []
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                # right click cancels premoves and selection, just like chess.com..
+                premoves.clear()
+                selected_sq, dragging = None, False
+
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                color = controlled_color()
+                if color is None or board.is_game_over():
+                    continue
+                sq = get_square_from_mouse(event.pos)
+                shown = apply_premoves(board, premoves)
+                if selected_sq is not None and try_move(shown, selected_sq, sq):
+                    selected_sq = None  # Click-to-move
+                    continue
+                piece = shown.piece_at(sq)
+                if piece and piece.color == color:
+                    deselect_on_release = selected_sq == sq
+                    selected_sq, dragging = sq, True
                 else:
-                    # Select a piece of the current player's color
-                    piece = board.piece_at(clicked_sq)
-                    if piece and piece.color == board.turn:
-                        selected_sq = clicked_sq
-                        valid_moves_for_selected = [
-                            m for m in board.legal_moves if m.from_square == selected_sq
-                        ]
-                    else:
+                    selected_sq = None
+
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1 and dragging:
+                dragging = False
+                sq = get_square_from_mouse(event.pos)
+                if sq == selected_sq:
+                    if deselect_on_release:
                         selected_sq = None
-                        valid_moves_for_selected = []
+                else:
+                    try_move(apply_premoves(board, premoves), selected_sq, sq)
+                    selected_sq = None  # illegal drops snap back
 
-        # 3. Render Current State (Draw before AI thinks so human sees their move!)
-        view.draw_game_state(board, selected_sq, valid_moves_for_selected)
+        # 3. Handle AI Turn (never blocks the window)
+        if not humans[board.turn] and not board.is_game_over():
+            if ai_job is None:
+                ai_job = start_ai(agents[board.turn], board)
+            elif ai_job["done"] and pygame.time.get_ticks() - ai_job["started"] >= AI_MIN_DELAY_MS:
+                ai_move = ai_job["move"]
+                error, ai_job = ai_job["error"], None
+                if error:
+                    print(f"AI CRASHED: {error!r}")
+                    running = False
+                elif ai_move not in board.legal_moves:
+                    print(f"ILLEGAL MOVE ATTEMPTED BY AI: {ai_move}")
+                    running = False
+                else:
+                    board.push(ai_move)
+                    # Play the next premove instantly, or drop the queue if illegal
+                    if premoves and humans[board.turn]:
+                        premove = premoves.pop(0)
+                        if premove in board.legal_moves:
+                            board.push(premove)
+                        else:
+                            premoves.clear()
+
+        # 4. Render Current State
+        if board.is_game_over():
+            premoves.clear()
+            selected_sq, dragging = None, False
+        shown = apply_premoves(board, premoves)
+        # drop the selection if that piece was just captured
+        if selected_sq is not None:
+            piece = shown.piece_at(selected_sq)
+            if not piece or piece.color != controlled_color():
+                selected_sq, dragging = None, False
+
+        view.draw_game_state(
+            board, shown, selected_sq, targets_for(shown, selected_sq), premoves,
+            pygame.mouse.get_pos() if dragging else None,
+        )
         pygame.display.flip()
-
-        # 4. Handle AI Turn
-        if not is_human_turn and not board.is_game_over():
-            pygame.time.delay(150)  # Slight pause so humans can follow AI vs AI games
-            active_agent = white_agent if board.turn == chess.WHITE else black_agent
-            
-            # Pass a copy of the board so a buggy agent can't corrupt the real game state!
-            ai_move = active_agent.get_move(board.copy())
-            
-            if ai_move in board.legal_moves:
-                board.push(ai_move)
-            else:
-                print(f"ILLEGAL MOVE ATTEMPTED BY AI: {ai_move}")
-                running = False
-
         clock.tick(60)
 
     pygame.quit()
