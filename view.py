@@ -9,16 +9,13 @@ HIGHLIGHT_LIGHT_SQ = (152, 219, 235)
 HIGHLIGHT_DARK_SQ = (110, 188, 211)
 PREMOVE_LIGHT_SQ = (244, 134, 122)
 PREMOVE_DARK_SQ = (214, 98, 90)
-LAST_MOVE_YELLOW = (245, 214, 66, 135)
 CHECK_RED = (220, 50, 47, 145)
 TEXT_BG = (0, 0, 0)
-
 
 PIECES = {
     'P': "wp.png", 'N': "wn.png", 'B': "wb.png", 'R': "wr.png", 'Q': "wq.png", 'K': "wk.png",
     'p': "bp.png", 'n': "bn.png", 'b': "bb.png", 'r': "br.png", 'q': "bq.png", 'k': "bk.png",
 }
-
 
 class ChessView:
     def __init__(self, screen: pygame.Surface, flipped: bool = False):
@@ -48,14 +45,14 @@ class ChessView:
         board is the real game
         shown is the board with premoves applied
         drag_pos is the mouse while dragging
-        last_move is the most recent non-player move (yellow highlight)
+        last_move is the most recent non-player move (blue highlight)
         """
         dragged_sq = selected_sq if drag_pos else None
         self.screen.blit(self.board_image, (0, 0))
 
         if last_move is not None:
-            self._highlight_alpha(last_move.from_square, LAST_MOVE_YELLOW)
-            self._highlight_alpha(last_move.to_square, LAST_MOVE_YELLOW)
+            self._highlight(last_move.from_square, HIGHLIGHT_LIGHT_SQ, HIGHLIGHT_DARK_SQ)
+            self._highlight(last_move.to_square, HIGHLIGHT_LIGHT_SQ, HIGHLIGHT_DARK_SQ)
 
         for move in premoves:
             self._highlight(move.from_square, PREMOVE_LIGHT_SQ, PREMOVE_DARK_SQ)
@@ -83,7 +80,6 @@ class ChessView:
         if self.flipped:
             col, row = 7 - col, 7 - row
         return pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
-
 
     def _highlight(self, sq: int, light: tuple[int, int, int], dark: tuple[int, int, int]):
         rect = self.square_rect(sq)

@@ -148,7 +148,7 @@ def main():
     dragging = False
     deselect_on_release = False
     premoves = []
-    last_ai_move = None
+    last_move = None
     ai_job = None
     running = True
     SOUNDS["game-start"].play()
@@ -169,13 +169,13 @@ def main():
 
     def try_move(shown, from_sq, to_sq) -> bool:
         """Play a move on our turn, or queue it as a premove."""
-        nonlocal last_ai_move
+        nonlocal last_move
         if to_sq not in targets_for(shown, from_sq):
             return False
         move = as_move(shown, from_sq, to_sq)
         if humans[board.turn]:
             push_move_with_sound(board, move, "move-self")
-            last_ai_move = None
+            last_move = move
         else:
             premoves.append(move)
             SOUNDS["premove"].play()
@@ -192,7 +192,7 @@ def main():
             elif event.type == pygame.KEYDOWN and keys[pygame.K_LSHIFT] and keys[pygame.K_r]:  # Reset
                 board.reset()
                 premoves.clear()
-                last_ai_move = None
+                last_move = None
                 selected_sq, dragging = None, False
                 ai_job = None  # Any search still running is ignored
                 SOUNDS["game-start"].play()
@@ -247,13 +247,13 @@ def main():
                     running = False
                 else:
                     push_move_with_sound(board, ai_move, "move-opponent")
-                    last_ai_move = ai_move
+                    last_move = ai_move
                     # Play the next premove instantly, or drop the queue if illegal
                     if premoves and humans[board.turn]:
                         premove = premoves.pop(0)
                         if premove in board.legal_moves:
                             push_move_with_sound(board, premove, "move-self")
-                            last_ai_move = None
+                            last_move = premove
                         else:
                             premoves.clear()
 
@@ -275,7 +275,7 @@ def main():
             targets_for(shown, selected_sq),
             premoves,
             pygame.mouse.get_pos() if dragging else None,
-            last_move=last_ai_move,
+            last_move,
         )
         pygame.display.flip()
         clock.tick(60)
