@@ -215,6 +215,7 @@ class ChessAgent:
         self.time_limit_s = time_limit_s
         self.ctx = ctx if ctx is not None else SearchContext()
         self._deadline: float | None = None
+        self.tricky_mode = True
 
     def _check_time(self) -> None:
         if self._deadline is not None and time.perf_counter() >= self._deadline:
@@ -338,6 +339,116 @@ class ChessAgent:
 
         return int(gain[0])
 
+    def _opponent_error_bonus(self, board: chess.Board, move: chess.Move, reply_depth: int = 2) -> float:
+        """
+        Measure how easy it is for the opponent to blunder after `move`.
+        Returns a bonus in centipawns based on how badly the opponent's 2nd/3rd best replies fail.
+        """
+        board.push(move)
+        if board.is_checkmate():
+            board.pop()
+            return 0.0
+
+        replies = list(board.legal_moves)
+        if len(replies) <= 1:
+            board.pop()
+            return 0.0
+
+        # Score each opponent reply from the OPPONENT'S perspective (higher = better for opponent)
+        reply_scores: list[float] = []
+        ordered_replies = self._order_moves(board, replies, ply=1)[:10]  # top 10 most plausible replies
+        for reply in ordered_replies:
+            board.push(reply)
+            # Negamax returns score for side-to-move (us), so negate for opponent's view
+            opp_score = -self._negamax(
+                board,
+                max(0, reply_depth - 1),
+                float("-inf"),
+                float("inf"),
+                ply=2,
+                allow_null=False,
+            )
+            board.pop()
+            reply_scores.append(opp_score)
+
+        board.pop()
+
+        if len(reply_scores) < 2:
+            return 0.0
+
+        # sort from opponent's BEST reply to WORST reply
+        reply_scores.sort(reverse=True)
+        best_reply = reply_scores[0]
+        second_reply = reply_scores[1]
+        third_reply = reply_scores[2] if len(reply_scores) >= 3 else second_reply
+
+        # how much the opponent loses if they miss the #1 defense
+        drop_to_2nd = max(0.0, best_reply - second_reply)
+        drop_to_3rd = max(0.0, best_reply - third_reply)
+
+        # cap the drops so a single crazy blunder doesn't completely override objective play
+        bonus = min(drop_to_2nd, 300.0) * 0.20 + min(drop_to_3rd, 300.0) * 0.10
+
+        # extra nudge for forcing moves (checks) that narrow the opponent's options
+        if board.gives_check(move):
+            bonus += 15.0
+
+        return bonus
+
+    def _pick_tricky_move(
+        self,
+        board: chess.Board,
+        best_move: chess.Move,
+        best_score: float,
+        max_concession: float = 65.0,
+    ) -> chess.Move:
+        """
+        Re-rank top root moves by combining objective score with opponent-mistake potential.
+        `max_concession` is the max centipawns we're willing to give up for a trickier position.
+        """
+        # don't mess with forced mates or completely lost/winning endgames
+        if abs(best_score) > 500:
+            return best_move
+
+        # collect top 5 candidate moves via a fast shallow pass
+        candidates: list[tuple[chess.Move, float]] = [(best_move, best_score)]
+        ordered = self._order_moves(board, list(board.legal_moves), ply=0, tt_move=best_move)
+
+        for move in ordered:
+            if move == best_move:
+                continue
+            if len(candidates) >= 5:
+                break
+            board.push(move)
+            # Only care if the move is within `max_concession` of best_score
+            floor = best_score - max_concession
+            score = -self._negamax(
+                board,
+                max(1, self.max_depth - 2),
+                -best_score - 50,
+                -floor,
+                ply=1,
+                allow_null=True,
+            )
+            board.pop()
+            if score >= floor:
+                candidates.append((move, score))
+
+        if len(candidates) == 1:
+            return best_move
+
+        chosen_move = best_move
+        chosen_practical_score = float("-inf")
+
+        for move, obj_score in candidates:
+            trap_bonus = self._opponent_error_bonus(board, move, reply_depth=2)
+            practical_score = obj_score + trap_bonus
+            if practical_score > chosen_practical_score:
+                chosen_practical_score = practical_score
+                chosen_move = move
+
+        return chosen_move
+
     def _book_move(self, board: chess.Board) -> chess.Move | None:
         if not self.use_book or board.fullmove_number > 8:
             return None
@@ -411,6 +522,12 @@ class ChessAgent:
                 return best_move
         finally:
             self._deadline = None
+
+        if self.tricky_mode and prev_score is not None:
+            try:
+                return self._pick_tricky_move(board, best_move, prev_score)
+            except _SearchTimeout:
+                return best_move
 
         return best_move
 
@@ -823,7 +940,7 @@ class ChessAgent:
             + king_pst_diff
         )
 
-        # Smoothly tapered opening/middlegame principles (no hard move-number cliff)
+        # dmoothly tapered opening/middlegame principles (no hard move-number cliff)
         opening_diff = phase * (
             self._opening_bonus(board, chess.WHITE) - self._opening_bonus(board, chess.BLACK)
         )
@@ -840,7 +957,7 @@ class ChessAgent:
         home_e_pawn = chess.E2 if color == chess.WHITE else chess.E7
         home_d_pawn = chess.D2 if color == chess.WHITE else chess.D7
 
-        # Mild development bonus (kept small so it doesn't override tactical safety)
+        # mild development bonus (kept small so it doesn't override tactical safety)
         undeveloped_minors = 0
         for sq in board.pieces(chess.KNIGHT, color):
             if chess.square_rank(sq) != back_rank:
@@ -853,7 +970,7 @@ class ChessAgent:
             else:
                 undeveloped_minors += 1
 
-        # Discourage blocking central pawns with pieces
+        # discourage blocking central pawns with pieces
         for home_sq in (home_e_pawn, home_d_pawn):
             piece = board.piece_at(home_sq)
             if piece is None:
@@ -861,19 +978,19 @@ class ChessAgent:
             elif piece.color == color and piece.piece_type != chess.PAWN:
                 bonus -= 18.0
 
-        # Discourage early queen sorties while minors are undeveloped
+        # discourage early queen sorties while minors are undeveloped
         for sq in board.pieces(chess.QUEEN, color):
             if chess.square_rank(sq) != back_rank:
                 bonus -= 12.0 * undeveloped_minors
 
-        # Central occupation and control
+        # central occupation and control
         for sq in CENTER_SQUARES:
             piece = board.piece_at(sq)
             if piece is not None and piece.color == color:
                 bonus += 16.0 if piece.piece_type == chess.PAWN else 8.0
             bonus += 3.0 * len(board.attackers(color, sq))
 
-        # Castling & king safety
+        # castling & king safety
         king_sq = board.king(color)
         if king_sq is not None:
             king_file = chess.square_file(king_sq)
