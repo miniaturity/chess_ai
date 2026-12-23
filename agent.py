@@ -1065,4 +1065,22 @@ class ChessAgent:
                     pawn_defenders = chess.BB_PAWN_ATTACKS[enemy][sq] & own_pawns
                     score += 22.0 if pawn_defenders else 10.0
 
+        # king-zone attack pressure (encourages sharp, hard-to-defend attacks)
+        enemy_king_sq = board.king(enemy)
+        if enemy_king_sq is not None and phase > 0.25:
+            king_zone = int(chess.BB_KING_ATTACKS[enemy_king_sq]) | (1 << enemy_king_sq)
+            attack_units = 0
+            for pt, weight in (
+                (chess.KNIGHT, 2),
+                (chess.BISHOP, 2),
+                (chess.ROOK, 3),
+                (chess.QUEEN, 5),
+            ):
+                for sq in board.pieces(pt, color):
+                    if int(board.attacks_mask(sq)) & king_zone:
+                        attack_units += weight
+            # Non-linear scaling: 1 piece near the king is harmless; 3+ pieces is a real attack
+            if attack_units >= 4:
+                score += (attack_units * attack_units) * 1.2 * phase
+
         return score
