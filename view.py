@@ -69,7 +69,7 @@ class ChessView:
             self._highlight(selected_sq, HIGHLIGHT_LIGHT_SQ, HIGHLIGHT_DARK_SQ)
 
         self._draw_pieces(shown, dragged_sq)
-        self._draw_move_hints(shown, targets)
+        self._draw_move_hints(shown, targets, mouse_pos)
         self._draw_hover(shown, mouse_pos, drag_pos)
 
         if dragged_sq is not None and drag_pos is not None:
@@ -100,13 +100,25 @@ class ChessView:
         pygame.draw.circle(shape_surface, color, (radius, radius), radius, width)
         self.screen.blit(shape_surface, target_rect)
 
-    def _draw_move_hints(self, board: chess.Board, targets: list[int]):
+    def get_mouse_sq(self, mouse_pos: tuple[int, int]):
+        col = min(max(mouse_pos[0] // SQ_SIZE, 0), DIMENSION - 1)
+        row = min(max(mouse_pos[1] // SQ_SIZE, 0), DIMENSION - 1)
+        mouse_sq = chess.square(col, 7 - row)
+        if self.flipped:
+            mouse_sq = chess.square(7 - col, row)
+        return mouse_sq
+
+    def _draw_move_hints(self, board: chess.Board, targets: list[int], mouse_pos: tuple[int, int]):
         for sq in set(targets):
             center = self.square_rect(sq).center
             if board.piece_at(sq):
                 self._draw_transparent_circle((0, 0, 0, 30), center, SQ_SIZE // 2, 7)
             else:
-                self._draw_transparent_circle((0, 0, 0, 30), center, SQ_SIZE // 6)
+                mouse_sq = self.get_mouse_sq(mouse_pos)
+                radius = SQ_SIZE // 6
+                if sq == mouse_sq:
+                    radius *= 1.5
+                self._draw_transparent_circle((0, 0, 0, 30), center, radius)
 
     def _draw_pieces(self, board: chess.Board, dragged_sq: int | None):
         for sq, piece in board.piece_map().items():
@@ -126,12 +138,10 @@ class ChessView:
     def _draw_hover(self, board: chess.Board, mouse_pos: tuple[int, int], drag_pos):
         if mouse_pos is None:
             return
+        mouse_sq = self.get_mouse_sq(mouse_pos)
         col = min(max(mouse_pos[0] // SQ_SIZE, 0), DIMENSION - 1)
         row = min(max(mouse_pos[1] // SQ_SIZE, 0), DIMENSION - 1)
-        sq = chess.square(col, 7 - row)
-        if self.flipped:
-            sq = chess.square(7 - col, row)
-        if board.piece_at(sq) or drag_pos is not None:
+        if board.piece_at(mouse_sq) or drag_pos is not None:
             hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
             pygame.draw.rect(self.screen, (255, 255, 255), hover, 3)
 
