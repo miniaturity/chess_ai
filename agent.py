@@ -6,6 +6,7 @@ import chess.polyglot
 from tt import EXACT, LOWER, UPPER, SearchContext, TTEntry
 
 MATE_SCORE = 99999
+QS_MAX_DEPTH = 10
 
 # Piece-Square Tables (from White's perspective, index 0 = a1, 63 = h8)
 PAWN_PST = [
@@ -208,14 +209,15 @@ class ChessAgent:
         use_book: bool = True,
         time_limit_s: float | None = None,
         ctx: SearchContext | None = None,
+        tricky_mode: bool = False,
     ):
         self.color = color
         self.max_depth = max_depth
         self.use_book = use_book
         self.time_limit_s = time_limit_s
         self.ctx = ctx if ctx is not None else SearchContext()
+        self.tricky_mode = tricky_mode
         self._deadline: float | None = None
-        self.tricky_mode = True
 
     def _check_time(self) -> None:
         if self._deadline is not None and time.perf_counter() >= self._deadline:
@@ -304,7 +306,6 @@ class ChessAgent:
             if not side_attackers:
                 break
 
-            # Find least valuable attacker for `turn`
             atk_sq = None
             atk_pt = None
             for pt, bb in (
@@ -324,12 +325,20 @@ class ChessAgent:
             if atk_sq is None or atk_pt is None:
                 break
 
+            next_occupancy = occupancy & ~int(chess.BB_SQUARES[atk_sq])
+            # King cannot capture if the opponent still attacks the target square
+            if atk_pt == chess.KING and (
+                self._attackers_to_square(board, to_sq, next_occupancy)
+                & board.occupied_co[not turn]
+            ):
+                break
+
             depth += 1
             gain[depth] = PIECE_VALUES[current_piece_type] - gain[depth - 1]
             if max(-gain[depth - 1], gain[depth]) < 0:
                 break
 
-            occupancy &= ~int(chess.BB_SQUARES[atk_sq])
+            occupancy = next_occupancy
             current_piece_type = atk_pt
             turn = not turn
 
@@ -338,116 +347,6 @@ class ChessAgent:
             gain[depth] = -max(-gain[depth], gain[depth + 1])
 
         return int(gain[0])
-
-    def _opponent_error_bonus(self, board: chess.Board, move: chess.Move, reply_depth: int = 2) -> float:
-        """
-        Measure how easy it is for the opponent to blunder after `move`.
-        Returns a bonus in centipawns based on how badly the opponent's 2nd/3rd best replies fail.
-        """
-        board.push(move)
-        if board.is_checkmate():
-            board.pop()
-            return 0.0
-
-        replies = list(board.legal_moves)
-        if len(replies) <= 1:
-            board.pop()
-            return 0.0
-
-        # Score each opponent reply from the OPPONENT'S perspective (higher = better for opponent)
-        reply_scores: list[float] = []
-        ordered_replies = self._order_moves(board, replies, ply=1)[:10]  # top 10 most plausible replies
-        for reply in ordered_replies:
-            board.push(reply)
-            # Negamax returns score for side-to-move (us), so negate for opponent's view
-            opp_score = -self._negamax(
-                board,
-                max(0, reply_depth - 1),
-                float("-inf"),
-                float("inf"),
-                ply=2,
-                allow_null=False,
-            )
-            board.pop()
-            reply_scores.append(opp_score)
-
-        board.pop()
-
-        if len(reply_scores) < 2:
-            return 0.0
-
-        # sort from opponent's BEST reply to WORST reply
-        reply_scores.sort(reverse=True)
-        best_reply = reply_scores[0]
-        second_reply = reply_scores[1]
-        third_reply = reply_scores[2] if len(reply_scores) >= 3 else second_reply
-
-        # how much the opponent loses if they miss the #1 defense
-        drop_to_2nd = max(0.0, best_reply - second_reply)
-        drop_to_3rd = max(0.0, best_reply - third_reply)
-
-        # cap the drops so a single crazy blunder doesn't completely override objective play
-        bonus = min(drop_to_2nd, 300.0) * 0.20 + min(drop_to_3rd, 300.0) * 0.10
-
-        # extra nudge for forcing moves (checks) that narrow the opponent's options
-        if board.gives_check(move):
-            bonus += 15.0
-
-        return bonus
-
-    def _pick_tricky_move(
-        self,
-        board: chess.Board,
-        best_move: chess.Move,
-        best_score: float,
-        max_concession: float = 65.0,
-    ) -> chess.Move:
-        """
-        Re-rank top root moves by combining objective score with opponent-mistake potential.
-        `max_concession` is the max centipawns we're willing to give up for a trickier position.
-        """
-        # don't mess with forced mates or completely lost/winning endgames
-        if abs(best_score) > 500:
-            return best_move
-
-        # collect top 5 candidate moves via a fast shallow pass
-        candidates: list[tuple[chess.Move, float]] = [(best_move, best_score)]
-        ordered = self._order_moves(board, list(board.legal_moves), ply=0, tt_move=best_move)
-
-        for move in ordered:
-            if move == best_move:
-                continue
-            if len(candidates) >= 5:
-                break
-            board.push(move)
-            # Only care if the move is within `max_concession` of best_score
-            floor = best_score - max_concession
-            score = -self._negamax(
-                board,
-                max(1, self.max_depth - 2),
-                -best_score - 50,
-                -floor,
-                ply=1,
-                allow_null=True,
-            )
-            board.pop()
-            if score >= floor:
-                candidates.append((move, score))
-
-        if len(candidates) == 1:
-            return best_move
-
-        chosen_move = best_move
-        chosen_practical_score = float("-inf")
-
-        for move, obj_score in candidates:
-            trap_bonus = self._opponent_error_bonus(board, move, reply_depth=2)
-            practical_score = obj_score + trap_bonus
-            if practical_score > chosen_practical_score:
-                chosen_practical_score = practical_score
-                chosen_move = move
-
-        return chosen_move
 
     def _book_move(self, board: chess.Board) -> chess.Move | None:
         if not self.use_book or board.fullmove_number > 8:
@@ -470,6 +369,8 @@ class ChessAgent:
         legal_moves = list(board.legal_moves)
         if not legal_moves:
             raise ValueError("No legal moves available.")
+        if len(legal_moves) == 1:
+            return legal_moves[0]
 
         book_move = self._book_move(board)
         if book_move is not None:
@@ -484,7 +385,7 @@ class ChessAgent:
         )
 
         prev_score: float | None = None
-        completed_any_depth = False
+        completed_depth = 0
         try:
             for depth in range(1, self.max_depth + 1):
                 if depth > 1:
@@ -508,7 +409,7 @@ class ChessAgent:
                         else:
                             best_move = move
                             prev_score = score
-                            completed_any_depth = True
+                            completed_depth = depth
                             break
                 else:
                     move, score = self._search_root(
@@ -516,20 +417,127 @@ class ChessAgent:
                     )
                     best_move = move
                     prev_score = score
-                    completed_any_depth = True
+                    completed_depth = depth
+
+            if self.tricky_mode and prev_score is not None and completed_depth >= 1:
+                best_move = self._pick_tricky_move(
+                    board,
+                    best_move,
+                    prev_score,
+                    search_depth=completed_depth,
+                )
         except _SearchTimeout:
-            if not completed_any_depth:
-                return best_move
+            return best_move
         finally:
             self._deadline = None
 
-        if self.tricky_mode and prev_score is not None:
-            try:
-                return self._pick_tricky_move(board, best_move, prev_score)
-            except _SearchTimeout:
-                return best_move
-
         return best_move
+
+    def _opponent_error_bonus(
+        self,
+        board: chess.Board,
+        move: chess.Move,
+        reply_depth: int = 2,
+    ) -> float:
+        """Reward moves where the opponent's 2nd/3rd best replies drop off sharply."""
+        self._check_time()
+        board.push(move)
+        if board.is_checkmate():
+            board.pop()
+            return 0.0
+
+        gives_check = board.is_check()
+        replies = list(board.legal_moves)
+        if len(replies) <= 1:
+            board.pop()
+            return 0.0
+
+        reply_scores: list[float] = []
+        for reply in self._order_moves(board, replies, ply=1)[:10]:
+            self._check_time()
+            board.push(reply)
+            opp_score = -self._negamax(
+                board,
+                max(0, reply_depth - 1),
+                float("-inf"),
+                float("inf"),
+                ply=2,
+                allow_null=False,
+            )
+            board.pop()
+            reply_scores.append(opp_score)
+
+        board.pop()
+        if len(reply_scores) < 2:
+            return 0.0
+
+        reply_scores.sort(reverse=True)
+        best_reply = reply_scores[0]
+        second_reply = reply_scores[1]
+        third_reply = reply_scores[2] if len(reply_scores) >= 3 else second_reply
+
+        drop_to_2nd = max(0.0, best_reply - second_reply)
+        drop_to_3rd = max(0.0, best_reply - third_reply)
+
+        bonus = min(drop_to_2nd, 200.0) * 0.12 + min(drop_to_3rd, 200.0) * 0.06
+        if gives_check:
+            bonus += 5.0
+        return bonus
+
+    def _pick_tricky_move(
+        self,
+        board: chess.Board,
+        best_move: chess.Move,
+        best_score: float,
+        search_depth: int,
+        max_concession: float = 35.0,
+        max_probes: int = 8,
+    ) -> chess.Move:
+        """Re-rank objectively verified full-depth candidates by practical difficulty."""
+        if abs(best_score) > 400.0:
+            return best_move
+
+        floor = best_score - max_concession
+        candidates: list[tuple[chess.Move, float]] = [(best_move, best_score)]
+        ordered = self._order_moves(board, list(board.legal_moves), ply=0, tt_move=best_move)
+
+        probed = 0
+        for move in ordered:
+            if move == best_move:
+                continue
+            if len(candidates) >= 4 or probed >= max_probes:
+                break
+            probed += 1
+            self._check_time()
+
+            board.push(move)
+            # Full completed depth; +1.0 buffer on beta prevents fail-hard cutoffs leaking at floor
+            score = -self._negamax(
+                board,
+                max(0, search_depth - 1),
+                -best_score - 50.0,
+                -floor + 1.0,
+                ply=1,
+                allow_null=True,
+            )
+            board.pop()
+
+            if score > floor:
+                # Cap at best_score to prevent fail-low bounds from inflating an alternative
+                candidates.append((move, min(score, best_score)))
+
+        if len(candidates) == 1:
+            return best_move
+
+        chosen_move = best_move
+        chosen_practical = float("-inf")
+        for move, obj_score in candidates:
+            practical = obj_score + self._opponent_error_bonus(board, move, reply_depth=2)
+            if practical > chosen_practical:
+                chosen_practical = practical
+                chosen_move = move
+
+        return chosen_move
 
     def _search_root(
         self,
@@ -550,7 +558,6 @@ class ChessAgent:
             if idx == 0:
                 score = -self._negamax(board, depth - 1, -beta, -alpha, ply=1, allow_null=True)
             else:
-                # Principal Variation Search (null-window scout)
                 score = -self._negamax(board, depth - 1, -alpha - 1, -alpha, ply=1, allow_null=True)
                 if alpha < score < beta:
                     score = -self._negamax(board, depth - 1, -beta, -alpha, ply=1, allow_null=True)
@@ -586,7 +593,7 @@ class ChessAgent:
         ply: int,
         allow_null: bool,
     ) -> float:
-        """Negamax with Alpha-Beta, TT, Check Extensions, NMP, PVS, LMR, killers, and history."""
+        """Negamax with Alpha-Beta, TT, capped check extensions, RFP, NMP, PVS, and LMR."""
         self._check_time()
 
         if (
@@ -617,24 +624,20 @@ class ChessAgent:
         if not legal_moves:
             return -(MATE_SCORE - ply) if in_check else 0.0
 
-        # Check extension to prevent horizon-effect tactical blunders
-        if in_check:
+        # Capped check extension to catch tactical checks without exploding search time
+        if in_check and ply < self.max_depth + 4:
             depth += 1
 
         if depth <= 0:
-            return self._quiescence(board, alpha, beta, ply=ply, qs_depth=10)
+            return self._quiescence(board, alpha, beta, ply=ply, qs_depth=QS_MAX_DEPTH)
 
         turn = board.turn
 
-        # Reverse Futility Pruning: if static eval is way above beta at shallow depth, prune
-        if (
-            not in_check
-            and depth <= 2
-            and ply > 0
-            and abs(beta) < MATE_SCORE - 500
-        ):
+        # Compute static eval once for Reverse Futility Pruning (wide margin) and NMP
+        static_eval: float | None = None
+        if not in_check and ply > 0 and abs(beta) < MATE_SCORE - 500:
             static_eval = self.evaluate_side_to_move(board)
-            if static_eval - 120 * depth >= beta:
+            if depth <= 2 and static_eval - 250.0 * depth >= beta:
                 return static_eval
 
         # Null-move pruning (only when static eval is already >= beta)
@@ -647,14 +650,18 @@ class ChessAgent:
             and depth >= 3
             and not in_check
             and has_non_pawn
-            and ply > 0
-            and abs(beta) < MATE_SCORE - 500
-            and self.evaluate_side_to_move(board) >= beta
+            and static_eval is not None
+            and static_eval >= beta
         ):
             reduction = 2 + (1 if depth >= 6 else 0)
             board.push(chess.Move.null())
             null_score = -self._negamax(
-                board, max(0, depth - 1 - reduction), -beta, -beta + 1, ply + 1, allow_null=False
+                board,
+                max(0, depth - 1 - reduction),
+                -beta,
+                -beta + 1,
+                ply + 1,
+                allow_null=False,
             )
             board.pop()
             if null_score >= beta:
@@ -723,7 +730,7 @@ class ChessAgent:
         alpha: float,
         beta: float,
         ply: int = 0,
-        qs_depth: int = 10,
+        qs_depth: int = QS_MAX_DEPTH,
     ) -> float:
         """Negamax quiescence search on captures, promotions, and first-ply checks."""
         self._check_time()
@@ -752,6 +759,10 @@ class ChessAgent:
                     alpha = score
             return alpha
 
+        # Guard stalemate in low-piece endgames without slowing middlegame leaf eval
+        if board.occupied.bit_count() <= 10 and not any(board.generate_legal_moves()):
+            return 0.0
+
         stand_pat = self.evaluate_side_to_move(board)
         if qs_depth <= 0:
             return stand_pat
@@ -760,22 +771,28 @@ class ChessAgent:
         if stand_pat > alpha:
             alpha = stand_pat
 
-        # Delta pruning: if even winning a queen cannot improve alpha, stop
-        if stand_pat + 975.0 < alpha:
+        promo_rank = chess.BB_RANK_7 if board.turn == chess.WHITE else chess.BB_RANK_2
+        has_promo_pawn = bool(board.pawns & board.occupied_co[board.turn] & promo_rank)
+
+        # Delta pruning: skip if even winning a queen cannot raise alpha (disabled when promoting)
+        if not has_promo_pawn and stand_pat + 975.0 < alpha:
             return alpha
 
-        # First ply of quiescence: include captures, promotions, and quiet checks (catches checking forks)
-        if qs_depth == 10:
+        # First ply of quiescence includes quiet checks to catch checking forks
+        if qs_depth == QS_MAX_DEPTH:
             tactical_moves = [
                 m
                 for m in board.legal_moves
                 if board.is_capture(m) or m.promotion or board.gives_check(m)
             ]
+        elif has_promo_pawn:
+            tactical_moves = [
+                m for m in board.legal_moves if board.is_capture(m) or m.promotion
+            ]
         else:
             tactical_moves = list(board.generate_legal_captures())
 
         for move in self._order_moves(board, tactical_moves, ply=ply):
-            # Only apply SEE pruning to non-promotion captures
             if board.is_capture(move) and not move.promotion:
                 attacker_pt = board.piece_type_at(move.from_square) or chess.PAWN
                 victim_pt = (
@@ -796,7 +813,7 @@ class ChessAgent:
                 alpha = score
 
         return alpha
-    
+
     def _order_moves(
         self,
         board: chess.Board,
@@ -851,7 +868,6 @@ class ChessAgent:
             score -= table[chess.square_mirror(sq)]
         return score
 
-
     def _game_phase(self, board: chess.Board) -> float:
         """Return 1.0 in full middlegame, tapering toward 0.0 in the endgame."""
         total = 24.0
@@ -860,62 +876,24 @@ class ChessAgent:
             phase += (len(board.pieces(pt, chess.WHITE)) + len(board.pieces(pt, chess.BLACK))) * w
         return min(phase, total) / total
 
-    def _hanging_penalty_stm(self, board: chess.Board) -> float:
-        """Turn-aware hanging/fork penalty from board.turn's perspective."""
-        us = board.turn
-        them = not us
-
-        def hanging_values(side: chess.Color, enemy: chess.Color) -> list[int]:
-            enemy_pawns = int(board.pieces(chess.PAWN, enemy))
-            # Squares attacked by enemy pawns (cheap bitboard shift)
-            if enemy == chess.WHITE:
-                enemy_pawn_atks = ((enemy_pawns & ~chess.BB_FILE_A) << 7) | ((enemy_pawns & ~chess.BB_FILE_H) << 9)
-            else:
-                enemy_pawn_atks = ((enemy_pawns & ~chess.BB_FILE_H) >> 7) | ((enemy_pawns & ~chess.BB_FILE_A) >> 9)
-
-            hanging: list[int] = []
-            for pt in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT):
-                val = EVAL_PIECE_VALUES[pt]
-                for sq in board.pieces(pt, side):
-                    # Attacked by an enemy pawn (almost always a losing trade for a piece)
-                    if enemy_pawn_atks & (1 << sq):
-                        hanging.append(val - 100)
-                    elif board.is_attacked_by(enemy, sq) and not board.is_attacked_by(side, sq):
-                        hanging.append(val)
-            return hanging
-
-        our_hanging = hanging_values(us, them)
-        their_hanging = hanging_values(them, us)
-
-        penalty = 0.0
-        # It's our turn: we can save 1 piece, so if 2+ are hanging (a fork!), penalize the 2nd biggest
-        if len(our_hanging) >= 2:
-            our_hanging.sort(reverse=True)
-            penalty -= our_hanging[1] * 0.75
-
-        # It's our turn: we can capture their biggest hanging piece right now
-        if their_hanging:
-            penalty += max(their_hanging) * 0.50
-
-        return penalty
-
     def evaluate_side_to_move(self, board: chess.Board) -> float:
-        """Evaluate from board.turn's perspective for Negamax."""
-        white_eval = self._evaluate_white(board)
+        """Evaluate cleanly and symmetrically from board.turn's perspective."""
+        white_eval = self._evaluate_white(board, check_terminal=False)
         return white_eval if board.turn == chess.WHITE else -white_eval
 
     def evaluate_board(self, board: chess.Board) -> float:
         """Evaluate from self.color's perspective (for compatibility)."""
-        white_eval = self._evaluate_white(board)
+        white_eval = self._evaluate_white(board, check_terminal=True)
         return white_eval if self.color == chess.WHITE else -white_eval
 
-    def _evaluate_white(self, board: chess.Board) -> float:
-        if board.is_insufficient_material():
-            return 0.0
-        if board.is_checkmate():
-            return -MATE_SCORE if board.turn == chess.WHITE else MATE_SCORE
-        if board.is_stalemate():
-            return 0.0
+    def _evaluate_white(self, board: chess.Board, check_terminal: bool = True) -> float:
+        if check_terminal:
+            if board.is_insufficient_material():
+                return 0.0
+            if board.is_checkmate():
+                return -MATE_SCORE if board.turn == chess.WHITE else MATE_SCORE
+            if board.is_stalemate():
+                return 0.0
 
         white_score = 0.0
         black_score = 0.0
@@ -940,7 +918,6 @@ class ChessAgent:
             + king_pst_diff
         )
 
-        # dmoothly tapered opening/middlegame principles (no hard move-number cliff)
         opening_diff = phase * (
             self._opening_bonus(board, chess.WHITE) - self._opening_bonus(board, chess.BLACK)
         )
@@ -957,7 +934,6 @@ class ChessAgent:
         home_e_pawn = chess.E2 if color == chess.WHITE else chess.E7
         home_d_pawn = chess.D2 if color == chess.WHITE else chess.D7
 
-        # mild development bonus (kept small so it doesn't override tactical safety)
         undeveloped_minors = 0
         for sq in board.pieces(chess.KNIGHT, color):
             if chess.square_rank(sq) != back_rank:
@@ -970,7 +946,6 @@ class ChessAgent:
             else:
                 undeveloped_minors += 1
 
-        # discourage blocking central pawns with pieces
         for home_sq in (home_e_pawn, home_d_pawn):
             piece = board.piece_at(home_sq)
             if piece is None:
@@ -978,19 +953,16 @@ class ChessAgent:
             elif piece.color == color and piece.piece_type != chess.PAWN:
                 bonus -= 18.0
 
-        # discourage early queen sorties while minors are undeveloped
         for sq in board.pieces(chess.QUEEN, color):
             if chess.square_rank(sq) != back_rank:
                 bonus -= 12.0 * undeveloped_minors
 
-        # central occupation and control
         for sq in CENTER_SQUARES:
             piece = board.piece_at(sq)
             if piece is not None and piece.color == color:
                 bonus += 16.0 if piece.piece_type == chess.PAWN else 8.0
             bonus += 3.0 * len(board.attackers(color, sq))
 
-        # castling & king safety
         king_sq = board.king(color)
         if king_sq is not None:
             king_file = chess.square_file(king_sq)
@@ -1055,7 +1027,7 @@ class ChessAgent:
                 if board.attackers(color, sq):
                     score += 12.0
 
-        # knight outposts: ranks 4-6 (for White) or 3-5 (for Black), safe from enemy pawns
+        # Knight outposts: ranks 4-6 (White) or 3-5 (Black), safe from enemy pawns
         for sq in board.pieces(chess.KNIGHT, color):
             r = chess.square_rank(sq)
             adv_rank = r if color == chess.WHITE else 7 - r
@@ -1065,7 +1037,7 @@ class ChessAgent:
                     pawn_defenders = chess.BB_PAWN_ATTACKS[enemy][sq] & own_pawns
                     score += 22.0 if pawn_defenders else 10.0
 
-        # king-zone attack pressure (encourages sharp, hard-to-defend attacks)
+        # King-zone attack pressure (capped so it steers play without sacrificing pieces)
         enemy_king_sq = board.king(enemy)
         if enemy_king_sq is not None and phase > 0.25:
             king_zone = int(chess.BB_KING_ATTACKS[enemy_king_sq]) | (1 << enemy_king_sq)
@@ -1079,8 +1051,7 @@ class ChessAgent:
                 for sq in board.pieces(pt, color):
                     if int(board.attacks_mask(sq)) & king_zone:
                         attack_units += weight
-            # Non-linear scaling: 1 piece near the king is harmless; 3+ pieces is a real attack
             if attack_units >= 4:
-                score += (attack_units * attack_units) * 1.2 * phase
+                score += min((attack_units * attack_units) * 0.6, 80.0) * phase
 
         return score
