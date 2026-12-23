@@ -20,14 +20,13 @@ HUMAN_PLAYS_WHITE = True
 HUMAN_PLAYS_BLACK = False
 AI_DEPTH = 3
 AI_MIN_DELAY_MS = 500  # Minimum time before the AI's move appears
-FLIP_BOARD = HUMAN_PLAYS_BLACK and not HUMAN_PLAYS_WHITE
+
 
 def get_square_from_mouse(pos: tuple[int, int]) -> int:
     col = min(max(pos[0] // SQ_SIZE, 0), 7)
     row = min(max(pos[1] // SQ_SIZE, 0), 7)
-    if FLIP_BOARD:
-        return chess.square(7 - col, row)
     return chess.square(col, 7 - row)
+
 
 def as_move(board: chess.Board, from_sq: int, to_sq: int) -> chess.Move:
     """Build a move, auto-promoting pawns to a Queen."""
@@ -112,6 +111,19 @@ def start_ai(agent: ChessAgent, board: chess.Board) -> dict:
     return job
 
 
+def get_draw_termination(board: chess.Board) -> chess.Termination | None:
+    """Return a draw termination if threefold repetition or the 50-move rule applies."""
+    if board.is_repetition(3) or board.can_claim_threefold_repetition():
+        return chess.Termination.THREEFOLD_REPETITION
+    if board.is_fifty_moves() or board.can_claim_fifty_moves():
+        return chess.Termination.FIFTY_MOVES
+    return None
+
+
+def is_game_over_with_draws(board: chess.Board) -> bool:
+    return board.is_game_over(claim_draw=True) or get_draw_termination(board) is not None
+
+
 def push_move_with_sound(board, move, default_sound):
     is_capture = board.is_capture(move)
     is_castling = board.is_castling(move)
@@ -127,8 +139,15 @@ def push_move_with_sound(board, move, default_sound):
         SOUNDS["promote"].play()
     else:
         SOUNDS[default_sound].play()
-    if board.is_game_over():
-        SOUNDS["game-end"].play()
+
+
+def reset_search_contexts(agents: dict[chess.Color, ChessAgent | None]) -> None:
+    """Clear transposition tables, killers, and history for all active AI agents."""
+    for agent in agents.values():
+        if agent is not None:
+            agent.ctx.tt.clear()
+            agent.ctx.killers.clear()
+            agent.ctx.history.clear()
 
 
 def main():
@@ -140,7 +159,7 @@ def main():
 
     # 1. Initialize Model, View, and Agents
     board = chess.Board()
-    view = ChessView(screen, flipped=FLIP_BOARD)
+    view = ChessView(screen)
     humans = {chess.WHITE: HUMAN_PLAYS_WHITE, chess.BLACK: HUMAN_PLAYS_BLACK}
     agents = {c: None if humans[c] else ChessAgent(c, max_depth=AI_DEPTH) for c in chess.COLORS}
 
@@ -148,8 +167,9 @@ def main():
     dragging = False
     deselect_on_release = False
     premoves = []
-    last_move = None
+    last_ai_move = None
     ai_job = None
+    game_over_sound_played = False
     running = True
     SOUNDS["game-start"].play()
 
@@ -169,19 +189,21 @@ def main():
 
     def try_move(shown, from_sq, to_sq) -> bool:
         """Play a move on our turn, or queue it as a premove."""
-        nonlocal last_move
+        nonlocal last_ai_move
         if to_sq not in targets_for(shown, from_sq):
             return False
         move = as_move(shown, from_sq, to_sq)
         if humans[board.turn]:
             push_move_with_sound(board, move, "move-self")
-            last_move = move
+            last_ai_move = None
         else:
             premoves.append(move)
             SOUNDS["premove"].play()
         return True
 
     while running:
+        game_over = is_game_over_with_draws(board)
+
         # 2. Handle User Input (allowed on both turns)
         for event in pygame.event.get():
             keys = pygame.key.get_pressed()
@@ -191,20 +213,21 @@ def main():
 
             elif event.type == pygame.KEYDOWN and keys[pygame.K_LSHIFT] and keys[pygame.K_r]:  # Reset
                 board.reset()
+                reset_search_contexts(agents)
                 premoves.clear()
-                last_move = None
+                last_ai_move = None
                 selected_sq, dragging = None, False
-                ai_job = None  # Any search still running is ignored
+                ai_job = None
+                game_over_sound_played = False
                 SOUNDS["game-start"].play()
 
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-                # Right-click cancels premoves and selection, just like chess.com
                 premoves.clear()
                 selected_sq, dragging = None, False
 
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 color = controlled_color()
-                if color is None or board.is_game_over():
+                if color is None or game_over:
                     continue
                 sq = get_square_from_mouse(event.pos)
                 shown = apply_premoves(board, premoves)
@@ -230,10 +253,10 @@ def main():
                 else:
                     if not try_move(apply_premoves(board, premoves), selected_sq, sq):
                         SOUNDS["illegal"].play()
-                    selected_sq = None  # illegal drops snap back
+                    selected_sq = None
 
         # 3. Handle AI Turn (never blocks the window)
-        if not humans[board.turn] and not board.is_game_over():
+        if not humans[board.turn] and not game_over:
             if ai_job is None:
                 ai_job = start_ai(agents[board.turn], board)
             elif ai_job["done"] and pygame.time.get_ticks() - ai_job["started"] >= AI_MIN_DELAY_MS:
@@ -247,22 +270,25 @@ def main():
                     running = False
                 else:
                     push_move_with_sound(board, ai_move, "move-opponent")
-                    last_move = ai_move
-                    # Play the next premove instantly, or drop the queue if illegal
-                    if premoves and humans[board.turn]:
+                    last_ai_move = ai_move
+                    if premoves and humans[board.turn] and not is_game_over_with_draws(board):
                         premove = premoves.pop(0)
                         if premove in board.legal_moves:
                             push_move_with_sound(board, premove, "move-self")
-                            last_move = premove
+                            last_ai_move = None
                         else:
                             premoves.clear()
 
         # 4. Render Current State
-        if board.is_game_over():
+        game_over = is_game_over_with_draws(board)
+        if game_over:
             premoves.clear()
             selected_sq, dragging = None, False
+            if not game_over_sound_played:
+                SOUNDS["game-end"].play()
+                game_over_sound_played = True
+
         shown = apply_premoves(board, premoves)
-        # Drop the selection if that piece was just captured
         if selected_sq is not None:
             piece = shown.piece_at(selected_sq)
             if not piece or piece.color != controlled_color():
@@ -276,8 +302,20 @@ def main():
             premoves,
             pygame.mouse.get_pos(),
             pygame.mouse.get_pos() if dragging else None,
-            last_move,
+            last_move=last_ai_move,
         )
+
+        # Draw explicit repetition / 50-move banner if board.outcome() is None
+        if game_over and board.outcome(claim_draw=True) is None:
+            draw_reason = get_draw_termination(board)
+            if draw_reason is not None:
+                overlay = pygame.Surface((WIDTH, 80))
+                overlay.set_alpha(210)
+                overlay.fill((0, 0, 0))
+                screen.blit(overlay, (0, HEIGHT // 2 - 40))
+                text_surf = view.banner_font.render(f"Draw ({draw_reason.name})!", True, (255, 255, 255))
+                screen.blit(text_surf, text_surf.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
+
         pygame.display.flip()
         clock.tick(60)
 
