@@ -124,10 +124,13 @@ class ChessView:
         self.screen.blit(enlarged_image, enlarged_image.get_rect(center=pos))
 
     def _draw_hover(self, board: chess.Board, mouse_pos: tuple[int, int], drag_pos):
-        if mouse_pos is None: return
+        if mouse_pos is None:
+            return
         col = min(max(mouse_pos[0] // SQ_SIZE, 0), DIMENSION - 1)
         row = min(max(mouse_pos[1] // SQ_SIZE, 0), DIMENSION - 1)
-        sq = chess.square(7 - col, row) if self.flipped else chess.square(row, 7 - col)
+        sq = chess.square(col, 7 - row)
+        if self.flipped:
+            sq = chess.square(7 - col, row)
         if board.piece_at(sq) or drag_pos is not None:
             hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
             pygame.draw.rect(self.screen, (255, 255, 255), hover, 3)

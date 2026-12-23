@@ -16,8 +16,8 @@ for s in SOUND_NAMES:
 
 # --- GAME SETTINGS ---
 # Set both to False to watch two AI agents battle each other!
-HUMAN_PLAYS_WHITE = False
-HUMAN_PLAYS_BLACK = True
+HUMAN_PLAYS_WHITE = True
+HUMAN_PLAYS_BLACK = False
 AI_DEPTH = 3
 AI_MIN_DELAY_MS = 500  # Minimum time before the AI's move appears
 FLIP_BOARD = HUMAN_PLAYS_BLACK and not HUMAN_PLAYS_WHITE
