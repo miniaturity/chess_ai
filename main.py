@@ -168,7 +168,7 @@ def main():
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     pygame.display.set_icon(pygame.image.load("assets/favicon.png"))
-    pygame.display.set_caption("AI Chess - MVC Architecture")
+    pygame.display.set_caption("Trickyfish (1900)")
     clock = pygame.time.Clock()
 
     # 1. Initialize Model, View, and Agents
@@ -206,13 +206,13 @@ def main():
 
     def try_move(shown, from_sq, to_sq) -> bool:
         """Play a move on our turn, or queue it as a premove."""
-        nonlocal last_ai_move
+        nonlocal last_move
         if to_sq not in targets_for(shown, from_sq):
             return False
         move = as_move(shown, from_sq, to_sq)
         if humans[board.turn]:
             push_move_with_sound(board, move, "move-self")
-            last_ai_move = None
+            last_move = move
         else:
             premoves.append(move)
             SOUNDS["premove"].play()
@@ -312,12 +312,12 @@ def main():
                     running = False
                 else:
                     push_move_with_sound(board, ai_move, "move-opponent")
-                    last_ai_move = ai_move
+                    last_move = ai_move
                     if premoves and humans[board.turn] and not is_game_over_with_draws(board):
                         premove = premoves.pop(0)
                         if premove in board.legal_moves:
                             push_move_with_sound(board, premove, "move-self")
-                            last_ai_move = None
+                            last_move = premove
                         else:
                             premoves.clear()
 
@@ -375,7 +375,6 @@ def main():
         clock.tick(60)
 
     pygame.quit()
-
 
 if __name__ == "__main__":
     main()
