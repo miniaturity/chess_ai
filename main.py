@@ -21,7 +21,7 @@ for s in SOUND_NAMES:
 # Set both to False to watch two AI agents battle each other!
 HUMAN_PLAYS_WHITE = True
 HUMAN_PLAYS_BLACK = False
-AI_DEPTH = 3
+AI_DEPTH = 6
 AI_MIN_DELAY_MS = 500  # Minimum time before the AI's move appears
 
 
@@ -354,7 +354,7 @@ def main():
             premoves,
             pygame.mouse.get_pos(),
             pygame.mouse.get_pos() if dragging else None,
-            last_move=last_ai_move,
+            last_move=board.peek() if board.move_stack else None,
             highlighted_squares=highlighted_squares,
             arrows=arrows,
             preview_arrow=preview_arrow,
