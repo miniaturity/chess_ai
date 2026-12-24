@@ -1,7 +1,10 @@
 import threading
 import pygame
 import chess
-from view import ChessView, WIDTH, HEIGHT, SQ_SIZE
+from view import (
+    ChessView, WIDTH, HEIGHT, SQ_SIZE,
+    RIGHT_CLICK_RED, ARROW_ORANGE, ANNOTATION_GREEN, ANNOTATION_BLUE,
+)
 from agent import ChessAgent
 
 # Load sounds
@@ -26,6 +29,17 @@ def get_square_from_mouse(pos: tuple[int, int]) -> int:
     col = min(max(pos[0] // SQ_SIZE, 0), 7)
     row = min(max(pos[1] // SQ_SIZE, 0), 7)
     return chess.square(col, 7 - row)
+
+
+def get_annotation_color(mods: int, is_arrow: bool) -> tuple[int, int, int, int]:
+    """Match chess.com modifier colors for right-click highlights and arrows."""
+    if mods & pygame.KMOD_SHIFT:
+        return ANNOTATION_GREEN
+    if mods & pygame.KMOD_ALT:
+        return ANNOTATION_BLUE
+    if mods & (pygame.KMOD_CTRL | pygame.KMOD_META):
+        return RIGHT_CLICK_RED
+    return ARROW_ORANGE if is_arrow else RIGHT_CLICK_RED
 
 
 def as_move(board: chess.Board, from_sq: int, to_sq: int) -> chess.Move:
@@ -167,6 +181,9 @@ def main():
     dragging = False
     deselect_on_release = False
     premoves = []
+    highlighted_squares: dict[int, tuple[int, int, int, int]] = {}
+    arrows: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    right_drag_start: int | None = None
     last_ai_move = None
     ai_job = None
     game_over_sound_played = False
@@ -215,6 +232,9 @@ def main():
                 board.reset()
                 reset_search_contexts(agents)
                 premoves.clear()
+                highlighted_squares.clear()
+                arrows.clear()
+                right_drag_start = None
                 last_ai_move = None
                 selected_sq, dragging = None, False
                 ai_job = None
@@ -222,13 +242,35 @@ def main():
                 SOUNDS["game-start"].play()
 
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                was_dragging = dragging
                 premoves.clear()
                 selected_sq, dragging = None, False
+                if not was_dragging:
+                    right_drag_start = get_square_from_mouse(event.pos)
+
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 3 and right_drag_start is not None:
+                end_sq = get_square_from_mouse(event.pos)
+                mods = pygame.key.get_mods()
+                if end_sq == right_drag_start:
+                    color = get_annotation_color(mods, is_arrow=False)
+                    if highlighted_squares.get(end_sq) == color:
+                        del highlighted_squares[end_sq]
+                    else:
+                        highlighted_squares[end_sq] = color
+                else:
+                    color = get_annotation_color(mods, is_arrow=True)
+                    key = (right_drag_start, end_sq)
+                    if arrows.get(key) == color:
+                        del arrows[key]
+                    else:
+                        arrows[key] = color
+                right_drag_start = None
 
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                color = controlled_color()
-                if color is None or game_over:
-                    continue
+                highlighted_squares.clear()
+                arrows.clear()
+                right_drag_start = None
+
                 sq = get_square_from_mouse(event.pos)
                 shown = apply_premoves(board, premoves)
                 if selected_sq is not None:
@@ -238,7 +280,7 @@ def main():
                     elif shown.piece_at(sq) is None:
                         SOUNDS["illegal"].play()
                 piece = shown.piece_at(sq)
-                if piece and piece.color == color:
+                if piece:
                     deselect_on_release = selected_sq == sq
                     selected_sq, dragging = sq, True
                 else:
@@ -291,8 +333,18 @@ def main():
         shown = apply_premoves(board, premoves)
         if selected_sq is not None:
             piece = shown.piece_at(selected_sq)
-            if not piece or piece.color != controlled_color():
+            if not piece:
                 selected_sq, dragging = None, False
+
+        preview_arrow = None
+        if right_drag_start is not None:
+            hover_sq = get_square_from_mouse(pygame.mouse.get_pos())
+            if hover_sq != right_drag_start:
+                preview_arrow = (
+                    right_drag_start,
+                    hover_sq,
+                    get_annotation_color(pygame.key.get_mods(), is_arrow=True),
+                )
 
         view.draw_game_state(
             board,
@@ -303,6 +355,9 @@ def main():
             pygame.mouse.get_pos(),
             pygame.mouse.get_pos() if dragging else None,
             last_move=last_ai_move,
+            highlighted_squares=highlighted_squares,
+            arrows=arrows,
+            preview_arrow=preview_arrow,
         )
 
         # Draw explicit repetition / 50-move banner if board.outcome() is None

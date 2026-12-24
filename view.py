@@ -1,3 +1,4 @@
+import math
 import pygame
 import chess
 
@@ -10,12 +11,17 @@ HIGHLIGHT_DARK_SQ = (110, 188, 211)
 PREMOVE_LIGHT_SQ = (244, 134, 122)
 PREMOVE_DARK_SQ = (214, 98, 90)
 CHECK_RED = (220, 50, 47, 145)
+RIGHT_CLICK_RED = (235, 97, 80, 204)
+ARROW_ORANGE = (255, 170, 0, 204)
+ANNOTATION_GREEN = (172, 206, 89, 204)
+ANNOTATION_BLUE = (82, 176, 220, 204)
 TEXT_BG = (0, 0, 0)
 
 PIECES = {
     'P': "wp.png", 'N': "wn.png", 'B': "wb.png", 'R': "wr.png", 'Q': "wq.png", 'K': "wk.png",
     'p': "bp.png", 'n': "bn.png", 'b': "bb.png", 'r': "br.png", 'q': "bq.png", 'k': "bk.png",
 }
+
 
 class ChessView:
     def __init__(self, screen: pygame.Surface, flipped: bool = False):
@@ -41,6 +47,9 @@ class ChessView:
         mouse_pos: tuple[int, int] | None,
         drag_pos: tuple[int, int] | None,
         last_move: chess.Move | None = None,
+        highlighted_squares: dict[int, tuple[int, int, int, int]] | None = None,
+        arrows: dict[tuple[int, int], tuple[int, int, int, int]] | None = None,
+        preview_arrow: tuple[int, int, tuple[int, int, int, int]] | None = None,
     ):
         """
         board is the real game
@@ -68,9 +77,14 @@ class ChessView:
         if selected_sq is not None:
             self._highlight(selected_sq, HIGHLIGHT_LIGHT_SQ, HIGHLIGHT_DARK_SQ)
 
+        if highlighted_squares:
+            for sq, rgba in highlighted_squares.items():
+                self._highlight_alpha(sq, rgba)
+
         self._draw_pieces(shown, dragged_sq)
         self._draw_move_hints(shown, targets)
         self._draw_hover(shown, mouse_pos, drag_pos)
+        self._draw_arrows(arrows, preview_arrow)
 
         if dragged_sq is not None and drag_pos is not None:
             self._draw_dragged(shown.piece_at(dragged_sq), drag_pos)
@@ -134,6 +148,105 @@ class ChessView:
         if board.piece_at(sq) or drag_pos is not None:
             hover = pygame.Rect(col * SQ_SIZE, row * SQ_SIZE, SQ_SIZE, SQ_SIZE)
             pygame.draw.rect(self.screen, (255, 255, 255), hover, 3)
+
+    def _draw_arrows(
+        self,
+        arrows: dict[tuple[int, int], tuple[int, int, int, int]] | None,
+        preview_arrow: tuple[int, int, tuple[int, int, int, int]] | None = None,
+    ):
+        preview_key = (preview_arrow[0], preview_arrow[1]) if preview_arrow else None
+        if arrows:
+            for (from_sq, to_sq), color in arrows.items():
+                if preview_arrow and (from_sq, to_sq) == preview_key and color != preview_arrow[2]:
+                    continue
+                self._draw_arrow(from_sq, to_sq, color)
+        if preview_arrow:
+            from_sq, to_sq, color = preview_arrow
+            # Avoid double-blending alpha when dragging over an identical arrow to toggle it off
+            if not (arrows and arrows.get((from_sq, to_sq)) == color):
+                self._draw_arrow(from_sq, to_sq, color)
+
+    def _draw_arrow(self, from_sq: int, to_sq: int, color: tuple[int, int, int, int]):
+        if from_sq == to_sq:
+            return
+
+        x0, y0 = self.square_rect(from_sq).center
+        x1, y1 = self.square_rect(to_sq).center
+
+        shaft_half_w = SQ_SIZE * 0.11
+        head_half_w = SQ_SIZE * 0.26
+        head_len = SQ_SIZE * 0.38
+        start_offset = SQ_SIZE * 0.30
+
+        df = abs(chess.square_file(to_sq) - chess.square_file(from_sq))
+        dr = abs(chess.square_rank(to_sq) - chess.square_rank(from_sq))
+
+        if {df, dr} == {1, 2}:
+            # Knight arrow: travel 2 squares along the long axis first, then turn 90 degrees for 1 square
+            if dr == 2:
+                corner_sq = chess.square(chess.square_file(from_sq), chess.square_rank(to_sq))
+            else:
+                corner_sq = chess.square(chess.square_file(to_sq), chess.square_rank(from_sq))
+            cx, cy = self.square_rect(corner_sq).center
+
+            len1 = math.hypot(cx - x0, cy - y0)
+            len2 = math.hypot(x1 - cx, y1 - cy)
+            ux, uy = (cx - x0) / len1, (cy - y0) / len1
+            vx, vy = (x1 - cx) / len2, (y1 - cy) / len2
+
+            sx, sy = x0 + ux * start_offset, y0 + uy * start_offset
+            bx, by = x1 - vx * head_len, y1 - vy * head_len
+
+            points = [
+                (sx - vx * shaft_half_w, sy - vy * shaft_half_w),
+                (cx - vx * shaft_half_w + ux * shaft_half_w, cy - vy * shaft_half_w + uy * shaft_half_w),
+                (bx + ux * shaft_half_w, by + uy * shaft_half_w),
+                (bx + ux * head_half_w, by + uy * head_half_w),
+                (x1, y1),
+                (bx - ux * head_half_w, by - uy * head_half_w),
+                (bx - ux * shaft_half_w, by - uy * shaft_half_w),
+                (cx + vx * shaft_half_w - ux * shaft_half_w, cy + vy * shaft_half_w - uy * shaft_half_w),
+                (sx + vx * shaft_half_w, sy + vy * shaft_half_w),
+            ]
+        else:
+            dx, dy = x1 - x0, y1 - y0
+            dist = math.hypot(dx, dy)
+            if dist < 1e-6:
+                return
+            ux, uy = dx / dist, dy / dist
+            nx, ny = -uy, ux
+
+            actual_start_offset = min(start_offset, max(0.0, dist - head_len - 2))
+            sx, sy = x0 + ux * actual_start_offset, y0 + uy * actual_start_offset
+            bx, by = x1 - ux * head_len, y1 - uy * head_len
+
+            points = [
+                (sx - nx * shaft_half_w, sy - ny * shaft_half_w),
+                (bx - nx * shaft_half_w, by - ny * shaft_half_w),
+                (bx - nx * head_half_w, by - ny * head_half_w),
+                (x1, y1),
+                (bx + nx * head_half_w, by + ny * head_half_w),
+                (bx + nx * shaft_half_w, by + ny * shaft_half_w),
+                (sx + nx * shaft_half_w, sy + ny * shaft_half_w),
+            ]
+
+        # Render as a single polygon on a 2x supersampled surface for anti-aliased edges with no overlap seams
+        pad = 4
+        min_x = max(0, int(math.floor(min(p[0] for p in points))) - pad)
+        min_y = max(0, int(math.floor(min(p[1] for p in points))) - pad)
+        max_x = min(WIDTH, int(math.ceil(max(p[0] for p in points))) + pad)
+        max_y = min(HEIGHT, int(math.ceil(max(p[1] for p in points))) + pad)
+        w, h = max_x - min_x, max_y - min_y
+        if w <= 0 or h <= 0:
+            return
+
+        scale = 2
+        surf = pygame.Surface((w * scale, h * scale), pygame.SRCALPHA)
+        surf.fill((color[0], color[1], color[2], 0))
+        scaled_points = [((px - min_x) * scale, (py - min_y) * scale) for px, py in points]
+        pygame.draw.polygon(surf, color, scaled_points)
+        smooth_surf = pygame.transform.smoothscale(surf, (w, h))
+        self.screen.blit(smooth_surf, (min_x, min_y))
 
     def _draw_game_over(self, board: chess.Board):
         outcome = board.outcome()
